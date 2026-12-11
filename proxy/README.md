@@ -113,27 +113,51 @@ printf '%s' "$TOKEN" | gcloud secrets create pocketcasts-proxy-token --data-file
 To rotate a token later, use `versions add` instead of `create`. The service picks up the new
 value on its next deploy, since `--set-secrets` pins `:latest`.
 
-Grant the Cloud Run runtime service account read access:
+Create a service account for the proxy to run as, and give it read access to that one secret
+and nothing else:
 
 **PowerShell**
 
 ```powershell
-$NUM = gcloud projects describe $PROJECT --format "value(projectNumber)"
+$SA = "pc-proxy@$PROJECT.iam.gserviceaccount.com"
+gcloud iam service-accounts create pc-proxy --display-name "Pocket Casts proxy runtime"
 gcloud secrets add-iam-policy-binding pocketcasts-proxy-token `
+  --member "serviceAccount:$SA" `
+  --role roles/secretmanager.secretAccessor
+```
+
+**bash**
+
+```bash
+SA="pc-proxy@${PROJECT}.iam.gserviceaccount.com"
+gcloud iam service-accounts create pc-proxy --display-name "Pocket Casts proxy runtime"
+gcloud secrets add-iam-policy-binding pocketcasts-proxy-token \
+  --member="serviceAccount:$SA" \
+  --role=roles/secretmanager.secretAccessor
+```
+
+**Do not let it run as the default Compute Engine service account**, which is what Cloud Run
+uses when `--service-account` is left off. In many projects that account holds **Editor on the
+whole project**, and any code running in the container can fetch its access token from the
+metadata server. This container feeds media from public podcast feeds into ffmpeg, so an ffmpeg
+exploit would get that token, and with it the power to deploy images, add IAM members and run up
+your bill. A redeploy would undo none of that. The proxy calls no Google API (its logs are stdout,
+which Cloud Run collects without any role), so the one secret is all it needs.
+`docs/proxy-security.md` finding 4 has the details.
+
+Already deployed as the default account? Do the two commands above, then switch the running
+service and take the secret away from the old account. `services update` makes a new revision
+from the image already deployed, so nothing is rebuilt:
+
+```powershell
+gcloud run services update pc --region $REGION --service-account $SA
+$NUM = gcloud projects describe $PROJECT --format "value(projectNumber)"
+gcloud secrets remove-iam-policy-binding pocketcasts-proxy-token `
   --member "serviceAccount:$($NUM)-compute@developer.gserviceaccount.com" `
   --role roles/secretmanager.secretAccessor
 ```
 
 Write `$($NUM)-compute`, not `$NUM-compute` — a PowerShell variable name ends at the hyphen.
-
-**bash**
-
-```bash
-PROJECT_NUMBER=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
-gcloud secrets add-iam-policy-binding pocketcasts-proxy-token \
-  --member="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com" \
-  --role=roles/secretmanager.secretAccessor
-```
 
 ### 2. Deploy
 
@@ -156,6 +180,7 @@ From this `proxy/` directory:
 gcloud run deploy pc `
   --source . `
   --region $REGION `
+  --service-account $SA `
   --allow-unauthenticated `
   --memory 512Mi --cpu 1 `
   --timeout 3600 `
@@ -172,6 +197,7 @@ Put the command on one line if it misbehaves.
 gcloud run deploy pc \
   --source . \
   --region "$REGION" \
+  --service-account "$SA" \
   --allow-unauthenticated \
   --memory 512Mi --cpu 1 \
   --timeout 3600 \
@@ -179,8 +205,10 @@ gcloud run deploy pc \
   --set-secrets PROXY_TOKEN=pocketcasts-proxy-token:latest
 ```
 
-Four flags are load-bearing:
+Five flags are load-bearing:
 
+- **`--service-account`** — leave it off and the proxy runs as the default Compute Engine
+  account, often a project Editor. See *1. Mint a token* above.
 - **`--timeout 3600`** — the request stays open for the whole download. The 300 s default cuts
   it off mid-episode.
 - **`--allow-unauthenticated`** — the watch cannot do Google OAuth, so Cloud Run IAM cannot

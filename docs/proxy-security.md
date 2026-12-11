@@ -1,7 +1,8 @@
 # Transcoding proxy — security findings
 
 Reviewed 2026-08-27, against `proxy/main.py` as first written and the watch-side changes that
-call it. **All three are fixed, verified against a hostile origin, and deployed** — same day.
+call it. **Findings 1–3 are fixed, verified against a hostile origin, and deployed** — same day.
+**Finding 4**, the runtime service account, was raised and fixed on 2026-12-11.
 Each is kept below with the reasoning that produced it, because the fixes are only obviously
 correct next to the attack they close. The "checked and fine" list at the bottom is the other
 half of the value here: read it before re-investigating anything.
@@ -163,6 +164,49 @@ value over an unprivileged user is small.
 
 ---
 
+## 4. The service runs as the default Compute Engine service account, a project Editor
+
+**Severity: Medium.** It needs code execution in the container first, so nothing here is
+exploitable on its own. What it decides is **how bad an ffmpeg exploit is**: a compromised
+container, or the whole GCP project. **Fixed 2026-12-11.**
+
+`gcloud run deploy` with no `--service-account` runs the service as
+`<project-number>-compute@developer.gserviceaccount.com`, and `proxy/README.md` told readers to
+give *that* account the secret. Checked on the deployed service: it was running as that account,
+and the account held **`roles/editor` on the project**.
+
+Any process in the container can ask the metadata server for that account's access token. The
+SSRF fix (finding 1) stops the *proxy* from being pointed at the metadata server, and the
+non-root user (finding 3) limits what code can do inside the container. Neither stops code that
+already runs there from making the request itself. This container's input is media from public
+podcast feeds, parsed by ffmpeg, so one ffmpeg memory-safety bug with a crafted enclosure would be
+enough. Editor lets that code deploy images, change this service, create billable resources and
+add IAM members of its own. **A redeploy undoes none of that.** Recovering would mean going
+through IAM, service account keys, Cloud Run revisions, Artifact Registry and billing.
+
+### What was done
+
+A dedicated `pc-proxy` service account with **no project-level roles** and `secretAccessor` on
+`pocketcasts-proxy-token` only, and the service switched to it with `gcloud run services update
+--service-account`, which made a new revision from the image already deployed. That is the whole
+grant because the proxy calls no Google API: logs go to stdout, which Cloud Run collects without
+the runtime account needing any role.
+
+Verified on the deployed service: revision `pc-00015-f2n` serves 100% as
+`pc-proxy@<project>.iam.gserviceaccount.com`, `get-iam-policy` shows no project roles for it,
+the revision started (Cloud Run resolves the secret at revision start, so the account can read
+it), `/health` answers `ok` and `/selftest.mp3` without a token answers 401.
+
+`proxy/README.md` now creates the account and passes `--service-account` to `gcloud run
+deploy`, and has the commands for moving an existing deploy across.
+
+**Editor was deliberately left on the default account.** Other things in a project may depend on
+it, and once this service stops running as that account, the role no longer affects the proxy.
+Removing the default account's own `secretAccessor` binding on the token is the tidy-up. It
+does nothing for the proxy either way.
+
+---
+
 ## Checked and fine — do not re-investigate
 
 - **ffmpeg argument injection.** Not reachable. `subprocess.Popen` receives a list, and
@@ -244,4 +288,5 @@ The user is `pcproxy`.
 
 Findings 1 and 2 were one change: they share a code path, and fixing 2 without 1 leaves the
 hole while fixing 1 without 2 leaves a needless oracle. Finding 3 is independent and rode
-along.
+along. Finding 4 came later, on its own, and needed no code change: a deploy setting and an IAM
+grant.
